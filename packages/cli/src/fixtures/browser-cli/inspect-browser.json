@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 1,
+  "status": "ok",
+  "command": "inspect",
+  "target": "browser",
+  "ok": true,
+  "problems": [],
+  "buildId": "374a63d0f0af408383bb7f6c5f43d7cc7b7be5292a9602811ea74c357900d36d",
+  "browserDir": "examples/browser-demo/dist/browser",
+  "declaredCapabilityAdapters": [
+    {
+      "id": "runtime:timers",
+      "version": 1
+    },
+    {
+      "id": "runtime:crypto",
+      "version": 1
+    },
+    {
+      "id": "runtime:console",
+      "version": 1
+    },
+    {
+      "id": "runtime:fetch",
+      "version": 1
+    },
+    {
+      "id": "runtime:abort",
+      "version": 1
+    },
+    {
+      "id": "runtime:text",
+      "version": 1
+    },
+    {
+      "id": "runtime:url",
+      "version": 1
+    }
+  ],
+  "portabilityStates": {},
+  "integrity": {
+    "verified": true,
+    "checkedArtifacts": 7
+  },
+  "targetCompatibility": {
+    "target": "browser-wasm",
+    "handlerAbiVersion": 1,
+    "kernelAbiVersion": 1,
+    "cliSupports": true
+  },
+  "capabilities": {
+    "declared": [],
+    "perRoute": {
+      "hello.get": [],
+      "echo.post": []
+    },
+    "nativeOps": {
+      "timer": "cancellable delay (ms) → Promise<number>"
+    }
+  },
+  "deploymentRequirements": [
+    "static hosting only — no Velqu application server is implied by this artifact set",
+    "deployment-required imports were rejected at build time (BWASM-B-003 import policy)",
+    "capability adapters declared: runtime:timers@1, runtime:crypto@1, runtime:console@1, runtime:fetch@1, runtime:abort@1, runtime:text@1, runtime:url@1",
+    "pack references native operations (timer) — the browser lane provides them through the runtime host; native-only surfaces stay on the native runtime"
+  ],
+  "artifactInventory": [
+    {
+      "file": "app.browser.js",
+      "bytes": 3680,
+      "sha256": "3c491997801905a2f97fda9cc4cec182d1751642e16b5d93ad760c646d993b93",
+      "role": "build-input"
+    },
+    {
+      "file": "app.bundle.js",
+      "bytes": 54958,
+      "sha256": "ced9f50842a3d0bd55ea2625e60c26fb146f087cd3d4332474d156de5cb81aba",
+      "role": "handlerBundle"
+    },
+    {
+      "file": "app.qpack",
+      "bytes": 9599,
+      "sha256": "63acea410c18dd280d940685661612d5c9a43cf29a7f0c30e65aaacc5964b237",
+      "role": "pack"
+    },
+    {
+      "file": "browser-manifest.json",
+      "bytes": 499,
+      "sha256": "cce4f5c4dfd717c5e616703dffa216c33a2948a8e69a1103debdbf8d4ad0603b",
+      "role": "manifest"
+    },
+    {
+      "file": "capability-manifest.json",
+      "bytes": 470,
+      "sha256": "6b60640866f3ebfce9f6036a34945914c28e241c6b54ebd232438340a0c76fdb",
+      "role": "capabilities"
+    },
+    {
+      "file": "contract.json",
+      "bytes": 1904,
+      "sha256": "bb06fbf06fd5d3cc087a78598f6d73edee69e16ae4f4a9812cfd13b4e2bb279a",
+      "role": "contract"
+    },
+    {
+      "file": "index.html",
+      "bytes": 978,
+      "sha256": "7b961fec1cb3c43e95eec8620933fee4b50e75a0a6e5d605c8a32d127cf8fa74",
+      "role": "shell"
+    },
+    {
+      "file": "kernel.js",
+      "bytes": 9039,
+      "sha256": "dba80f5d7aba55b2a484bc5967c0a8e17e18d76fc1b13235fcf69640a60accb4",
+      "role": "shell"
+    },
+    {
+      "file": "kernel.wasm",
+      "bytes": 1736605,
+      "sha256": "bea82fc73370ede9c7d9b72c1e4913c37545e86366026d2f6b304f757aa2f94d",
+      "role": "kernelWasm"
+    },
+    {
+      "file": "page.js",
+      "bytes": 57863,
+      "sha256": "97a1374b3a1aa7b4d66875436b0068187b15bcb4093b7f0a8918ee5286017969",
+      "role": "shell"
+    },
+    {
+      "file": "schema-manifest.json",
+      "bytes": 1335,
+      "sha256": "edf6421034c896db6fbe3f921ad4c37bd5aa554f35377d378c46396b884a2775",
+      "role": "schemas"
+    },
+    {
+      "file": "service-worker.js",
+      "bytes": 11152,
+      "sha256": "973aabd77696baa03c2990ae12b1c40f49d5d79eb33efc6a241dba5132ec2aa5",
+      "role": "shell"
+    },
+    {
+      "file": "velqu-artifacts.json",
+      "bytes": 2370,
+      "sha256": "05e28b1f60d135eb7c2aeb82fcf14f3a74e22c782b461796cf9e8fe55ea60f62",
+      "role": "artifact-manifest"
+    },
+    {
+      "file": "worker.js",
+      "bytes": 57503,
+      "sha256": "d94b1fb99d6886e01cfbce24ac71c60a9c5cd0f43c03805e46cb7c2bd768618d",
+      "role": "shell"
+    }
+  ]
+}
