@@ -1,0 +1,52 @@
+name: Rust CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      # rust-toolchain.toml pins channel 1.96.0 (minimal profile), which
+      # rustup selects inside this repo; ensure clippy/rustfmt exist for
+      # that pinned toolchain too.
+      - name: Ensure clippy/rustfmt for pinned toolchain
+        run: rustup component add clippy rustfmt
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      # Test targets are excluded for now: q-schema-runtime lib tests
+      # include_str! conformance/schema/golden files that are not yet in
+      # this slim repo, so --all-targets (and cargo test --lib, which
+      # still builds lib-test targets) cannot compile. Once the golden
+      # files are added, restore --all-targets here and re-add a
+      # `cargo test --all-targets` step.
+      - name: Clippy
+        run: cargo clippy --lib --bins
+
+      - name: Check
+        run: cargo check --lib --bins
