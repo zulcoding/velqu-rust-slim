@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/q-runtime",
+    "crates/q-bytecode-tool",
+    "crates/q-engine",
+    "crates/q-runtime-model",
+    "crates/q-engine-quickjs",
+    "crates/q-http",
+    "crates/q-router",
+    "crates/q-browser-kernel",
+    "crates/q-bridge",
+    "crates/q-pack",
+    "crates/q-schema-runtime",
+    "crates/q-capabilities",
+    "crates/q-capability-postgres",
+    "crates/q-bench-support",
+    # The fuzz crate (cargo-fuzz) is excluded from the workspace: it
+    # builds with its own sanitizer/coverage RUSTFLAGS and lockfile
+    # (M6-002/#1318) so `cargo test --workspace` and release builds are
+    # never affected.
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# MIT decided OD-004; publish=false is the D4 fail-closed default:
+# MIT licensing is not permission to publish crates to crates.io.
+license = "MIT"
+repository = "https://github.com/ther12k/velqu"
+publish = false
+
+[workspace.dependencies]
+q-runtime = { path = "crates/q-runtime" }
+q-engine = { path = "crates/q-engine" }
+q-runtime-model = { path = "crates/q-runtime-model" }
+q-engine-quickjs = { path = "crates/q-engine-quickjs" }
+q-http = { path = "crates/q-http" }
+q-router = { path = "crates/q-router" }
+q-bridge = { path = "crates/q-bridge" }
+q-pack = { path = "crates/q-pack" }
+q-schema-runtime = { path = "crates/q-schema-runtime" }
+q-capabilities = { path = "crates/q-capabilities" }
+q-capability-postgres = { path = "crates/q-capability-postgres" }
+q-bench-support = { path = "crates/q-bench-support" }
+
+rquickjs = { version = "=0.12.2", features = ["full-async"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync", "fs", "process", "io-util"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "http1", "client", "client-legacy"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "webpki-tokio", "tls12"] }
+http-body-util = "0.1"
+bytes = "1"
+tokio-postgres = { version = "0.7", features = ["runtime"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+memmap2 = "0.9"
+ed25519-dalek = "2"
+thiserror = "2"
+sourcemap = "9"
+clap = { version = "4", features = ["derive"] }
+url = "2.5"
+percent-encoding = "2.3"
+getrandom = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

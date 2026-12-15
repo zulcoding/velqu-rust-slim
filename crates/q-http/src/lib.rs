@@ -1,0 +1,868 @@
+//! q-http — hyper 1.x HTTP/1.1 host with bounded admission, request IDs,
+//! structured completion logs, and deterministic graceful shutdown.
+//! Independently benchmarkable (no engine/route knowledge).
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hyper::body::Incoming;
+use hyper::header::{HeaderName, HeaderValue};
+use hyper::service::Service;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+
+/// M3-007-C/D + #1422: how serving ended and how connection tasks were
+/// accounted. `completed` counts connections that reached a terminal state
+/// during the drain budget window; `aborted` counts stragglers FORCE-ABORTED
+/// at budget expiry (M3-007-D): their tasks are aborted, which drops the
+/// in-flight handler futures — running each `CancelOnDrop` guard, settling
+/// the ownership binding and delivering `Engine::cancel` exactly once — so
+/// no invocation and no native task is orphaned. `reaped_while_serving`
+/// counts connection tasks reaped (#1422) while the server was still
+/// serving, BEFORE the shutdown signal — finished connections no longer
+/// linger in the task set until drain. Every admitted connection is
+/// accounted exactly once across the three counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServeDrain {
+    pub completed: usize,
+    pub aborted: usize,
+    pub reaped_while_serving: u64,
+}
+
+/// Admission/body limits (RUN-005). Defaults per docs/specs/pack-format-v1.md.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct Limits {
+    pub max_body_bytes: usize,
+    pub max_header_bytes: usize,
+    pub max_headers: usize,
+    pub max_uri_bytes: usize,
+    pub max_queue: usize,
+    pub header_read_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_body_bytes: 1 << 20,
+            max_header_bytes: 32 << 10,
+            max_headers: 64,
+            max_uri_bytes: 8 << 10,
+            max_queue: 256,
+            header_read_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Ingress headers that are ordinary request data, never identity,
+/// authentication, authorization, scheme, or routing input (ADR-0034).
+/// Keep this list closed and case-insensitive; adding a normalization or
+/// trust shortcut here would change the deployment security boundary.
+pub const UNTRUSTED_INGRESS_HEADERS: [&str; 7] = [
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-forwarded-all",
+    "forwarded",
+    "host",
+];
+
+/// Returns true for an ingress header that must never be treated as a
+/// connection identity claim. Header values remain readable as application
+/// data when a route declares them.
+pub fn is_untrusted_ingress_header(name: &str) -> bool {
+    UNTRUSTED_INGRESS_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// The only peer identity available to the runtime: the accepted TCP
+/// connection peer. Forwarded headers are deliberately not consulted.
+#[inline]
+pub fn connection_peer(peer_addr: SocketAddr, _headers: &hyper::HeaderMap) -> SocketAddr {
+    peer_addr
+}
+
+/// Native request parts retained through admission (M24-002-A). Method, Uri,
+/// HeaderMap, and the body stream stay in their hyper forms; the consumer
+/// materializes fields only when its pipeline needs them.
+pub struct NativeRequest {
+    pub request_id: String,
+    /// Connection peer address from `TcpListener::accept`; never derived
+    /// from a forwarded/header claim.
+    pub peer_addr: SocketAddr,
+    pub method: hyper::Method,
+    pub uri: hyper::Uri,
+    pub headers: hyper::HeaderMap,
+    pub body: Incoming,
+    pub started: Instant,
+}
+
+impl std::fmt::Debug for NativeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeRequest")
+            .field("request_id", &self.request_id)
+            .field("peer_addr", &self.peer_addr)
+            .field("method", &self.method)
+            .field("uri", &self.uri)
+            .field("header_count", &self.headers.len())
+            .field("started", &self.started)
+            .finish()
+    }
+}
+
+/// BETA-006-E: bounded trace-id extraction. Accepts `x-trace-id` or a
+/// W3C `traceparent` header; validates shape (printable ASCII, no
+/// whitespace/controls, <=128 chars) and returns a bounded id for the
+/// structured completion log — or None when absent/invalid. Trace ids
+/// are optional by design: absent means the log carries only the
+/// request id.
+pub const TRACE_ID_LIMIT: usize = 128;
+
+pub fn extract_trace_id(headers: &hyper::HeaderMap) -> Option<String> {
+    let raw = headers
+        .get("x-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            headers
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|tp| {
+                    // W3C traceparent: version-traceid-spanid-flags
+                    tp.split('-').nth(1).map(|s| s.to_string())
+                })
+        })?;
+    let id = raw.trim();
+    if id.is_empty() || id.len() > TRACE_ID_LIMIT {
+        return None;
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'{' && b != b'}')
+    {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+/// Materialize header pairs (lowercased keys) for the bridge's lazy JS
+/// surface. Bounded by the admission header limits already enforced.
+pub fn materialize_headers(map: &hyper::HeaderMap) -> Vec<(String, String)> {
+    map.iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_ascii_lowercase(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+}
+
+/// M24-005-C: declared-header value with the frozen duplicate/non-UTF8
+/// contract — repeated values join with ", " (HTTP list semantics, arrival
+/// order); bytes convert lossily to UTF-8 (invalid sequences become U+FFFD,
+/// never a panic, never a rejection); a declared-but-absent name yields None.
+pub fn declared_header_value(map: &hyper::HeaderMap, name: &str) -> Option<String> {
+    let mut joined = String::new();
+    for value in map.get_all(name).iter() {
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        joined.push_str(&String::from_utf8_lossy(value.as_bytes()));
+    }
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+/// Read the body once, stopping as soon as the byte budget would be exceeded
+/// (413) instead of buffering the whole stream first. Transport failures map
+/// to BadBody (400), matching the previous collect-then-check behavior.
+pub async fn collect_body_bounded(
+    mut body: Incoming,
+    max_bytes: usize,
+) -> Result<hyper::body::Bytes, HttpError> {
+    use http_body_util::BodyExt;
+    let mut buf = bytes::BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| HttpError::BadBody(e.to_string()))?;
+        if let Ok(data) = frame.into_data() {
+            if buf.len() + data.len() > max_bytes {
+                return Err(HttpError::Limited {
+                    status: 413,
+                    which: "body",
+                });
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok(buf.freeze())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HttpError {
+    #[error("http io: {0}")]
+    Io(#[from] std::io::Error),
+    /// request exceeded a limit → problem response with the given status
+    #[error("limit exceeded: {which}")]
+    Limited { status: u16, which: &'static str },
+    /// malformed body
+    #[error("bad body: {0}")]
+    BadBody(String),
+    #[error("queue full")]
+    QueueFull,
+}
+
+/// What the handler produces. Kept deliberately plain so the runtime maps
+/// outcomes (problems, engine results) without q-http knowing about them.
+pub struct PlainResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub head_only: bool,
+}
+
+pub type HandlerResult = Result<PlainResponse, HttpError>;
+
+/// Completion log line fields; the host writes them as one JSON object.
+#[derive(serde::Serialize)]
+pub struct CompletionRecord {
+    pub event: &'static str,
+    pub request_id: String,
+    pub route_id: String,
+    pub status: u16,
+    pub duration_ms: f64,
+    pub body_bytes: usize,
+    pub stage: &'static str,
+}
+
+pub trait CompletionSink: Send + Sync + 'static {
+    fn record(&self, rec: CompletionRecord);
+}
+
+pub struct StdoutJsonSink;
+
+impl CompletionSink for StdoutJsonSink {
+    fn record(&self, rec: CompletionRecord) {
+        if let Ok(line) = serde_json::to_string(&rec) {
+            println!("{line}");
+        }
+    }
+}
+
+struct Shared {
+    limits: Limits,
+    queue: Arc<tokio::sync::Semaphore>,
+    request_clock: AtomicU64,
+    start_unix_ms: u64,
+    /// #1422 anti-retention gauges: connections admitted into the serve
+    /// task set, and connection tasks reaped (joined) DURING serving. The
+    /// difference is the live+unreaped task count; it must not grow with
+    /// cumulative connection churn.
+    connections_spawned: AtomicU64,
+    connections_reaped: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct HttpHost {
+    shared: Arc<Shared>,
+}
+
+impl HttpHost {
+    pub fn new(limits: Limits) -> HttpHost {
+        HttpHost {
+            shared: Arc::new(Shared {
+                limits,
+                // one permit reserved for shutdown so release never deadlocks
+                queue: Arc::new(tokio::sync::Semaphore::new(limits.max_queue.max(1))),
+                request_clock: AtomicU64::new(1),
+                start_unix_ms: now_unix_ms(),
+                connections_spawned: AtomicU64::new(0),
+                connections_reaped: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.shared.limits
+    }
+
+    /// Cumulative accepted connections spawned into the serve task set
+    /// (#1422 observability).
+    pub fn connections_spawned(&self) -> u64 {
+        self.shared.connections_spawned.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative connection tasks reaped (joined) WHILE SERVING — before
+    /// any shutdown signal. Reaping during serving is what keeps retained
+    /// task state bounded under connection churn (#1422); connections that
+    /// finish during the drain wait are counted in `ServeDrain.completed`
+    /// instead, so the two counters never double-count.
+    pub fn connections_reaped(&self) -> u64 {
+        self.shared.connections_reaped.load(Ordering::Relaxed)
+    }
+
+    /// Returns the connection peer supplied by the accept loop. This API
+    /// intentionally has no forwarded-header parameter: a proxy claim can
+    /// never become a runtime identity by accident.
+    pub fn peer_addr(req: &NativeRequest) -> SocketAddr {
+        connection_peer(req.peer_addr, &req.headers)
+    }
+
+    /// Accept loop. Returns once `shutdown` fires AND in-flight work drained.
+    ///
+    /// M3-007-C: connection tasks are tracked; after the accept loop
+    /// stops, in-flight work is ALLOWED to complete — the drain wait is
+    /// bounded by `drain_budget` (ADR-0031 posture). Connections that
+    /// finish are counted; on budget expiry the stragglers are force-
+    /// aborted and counted (M3-007-D), so the caller can report both
+    /// honestly.
+    ///
+    /// #1422: completed connection tasks are reaped (joined) WHILE
+    /// SERVING, not only after shutdown. Tokio's `JoinSet` retains a task
+    /// entry for every spawned task until it is joined — spawning does not
+    /// reap — so joining only in the drain phase let finished-task entries
+    /// accumulate without bound under cumulative connection churn,
+    /// independent of `max_queue`. The serving-phase reap keeps retained
+    /// task state at the live-connection count; reaped-during-serving
+    /// connections are NOT part of `ServeDrain.completed` (drain-phase
+    /// accounting only).
+    pub async fn serve<H, F>(
+        self,
+        listener: TcpListener,
+        handler: H,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        drain_budget: std::time::Duration,
+    ) -> std::io::Result<ServeDrain>
+    where
+        H: Fn(NativeRequest) -> F + Send + Sync + 'static,
+        F: std::future::Future<Output = (HandlerResult, String, &'static str)> + Send,
+    {
+        let handler = Arc::new(handler);
+        let mut connections = tokio::task::JoinSet::new();
+        // Per-serve reap count for ServeDrain: the shared gauge is
+        // cumulative across serve() calls on a cloned host, so drain
+        // accounting tracks this call's reaps locally.
+        let mut reaped_while_serving: u64 = 0;
+        // M3-007-C: hyper's graceful-shutdown watcher. When triggered it
+        // closes IDLE keep-alive connections immediately and lets
+        // IN-FLIGHT requests finish before their connection closes.
+        let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() { break; }
+                }
+                accepted = listener.accept() => {
+                    let (stream, peer_addr) = match accepted {
+                        Ok(x) => x,
+                        Err(e) => return Err(e),
+                    };
+                    let host = self.clone();
+                    let handler = Arc::clone(&handler);
+                    let watcher = graceful.watcher();
+                    self.shared.connections_spawned.fetch_add(1, Ordering::Relaxed);
+                    connections.spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let service = ReqService {
+                            host: host.clone(),
+                            handler: Arc::clone(&handler),
+                            peer_addr,
+                        };
+                        let conn = hyper::server::conn::http1::Builder::new()
+                            .keep_alive(true)
+                            // hyper's default 8 KiB buffer would reject large
+                            // headers itself; size it so OUR header accounting
+                            // produces a proper 431 problem instead
+                            .max_buf_size((host.shared.limits.max_header_bytes + 64 * 1024).min(512 * 1024))
+                            .header_read_timeout(host.shared.limits.header_read_timeout)
+                            .timer(hyper_util::rt::TokioTimer::new())
+                            .serve_connection(io, service);
+                        if let Err(e) = watcher.watch(conn).await {
+                            let _ = e;
+                        }
+                    });
+                }
+                // #1422: reap finished connection tasks during serving so
+                // completed entries cannot accumulate until shutdown. The
+                // branch is disabled while the set is empty; join_next is
+                // cancel-safe, and serving-phase reaps go to the gauge,
+                // never into drain accounting.
+                joined = connections.join_next(), if !connections.is_empty() => {
+                    if joined.is_some() {
+                        self.shared.connections_reaped.fetch_add(1, Ordering::Relaxed);
+                        reaped_while_serving += 1;
+                    }
+                }
+            }
+        }
+        // M3-007-C/D: allow bounded in-flight completion. Idle
+        // keep-alive connections close at once; every in-flight request
+        // is allowed to finish; stragglers that outlive the drain
+        // budget are force-aborted (M3-007-D).
+        let mut completed: usize = 0;
+        let deadline = tokio::time::Instant::now() + drain_budget;
+        let graceful_wait = graceful.shutdown();
+        tokio::pin!(graceful_wait);
+        let mut graceful_done = false;
+        // Join connection tasks AS they finish during the drain window,
+        // concurrently with the graceful watcher wait. Awaiting the
+        // watchers first left normally-completed tasks unjoined in the
+        // set, so on budget expiry they were miscounted as aborted
+        // alongside the true stragglers.
+        let timed_out = loop {
+            if connections.is_empty() {
+                break false;
+            }
+            tokio::select! {
+                _ = &mut graceful_wait, if !graceful_done => {
+                    graceful_done = true;
+                }
+                joined = connections.join_next() => {
+                    if joined.is_some() {
+                        completed += 1;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    break true;
+                }
+            }
+        };
+        if timed_out {
+            // Collect any results that became ready at the deadline
+            // before classifying the remainder as stragglers.
+            while connections.try_join_next().is_some() {
+                completed += 1;
+            }
+            if !connections.is_empty() {
+                // M3-007-D: the budget fired with ACTIVE stragglers
+                // still open. Abort them THROUGH their tasks: tokio
+                // drops each connection future, which drops the in-flight
+                // handler future and runs its `CancelOnDrop` guard — the
+                // ownership binding settles and `Engine::cancel` is
+                // delivered exactly once; pending native ops are aborted
+                // by the worker's settlement owner. Reaping is bounded
+                // host-side work (guard drops only; no JS executes).
+                let aborted = connections.len();
+                connections.abort_all();
+                // Reap without counting: aborted stragglers are reported
+                // as aborted, never as completed.
+                while connections.join_next().await.is_some() {}
+                return Ok(ServeDrain {
+                    completed,
+                    aborted,
+                    reaped_while_serving,
+                });
+            }
+        }
+        Ok(ServeDrain {
+            completed,
+            aborted: 0,
+            reaped_while_serving,
+        })
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.shared.queue.available_permits()
+    }
+}
+
+fn query_raw_len(uri: &hyper::Uri) -> usize {
+    uri.query().map(|q| q.len() + 1).unwrap_or(0)
+}
+
+struct ReqService<H> {
+    host: HttpHost,
+    handler: Arc<H>,
+    peer_addr: SocketAddr,
+}
+
+impl<H, F> Service<Request<Incoming>> for ReqService<H>
+where
+    H: Fn(NativeRequest) -> F + Send + Sync + 'static,
+    F: std::future::Future<Output = (HandlerResult, String, &'static str)> + Send,
+{
+    type Response = Response<http_body_util::Full<hyper::body::Bytes>>;
+    type Error = HttpError;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn call(&self, req: Request<Incoming>) -> Self::Future {
+        let host = self.host.clone();
+        let handler = Arc::clone(&self.handler);
+        let peer_addr = self.peer_addr;
+        Box::pin(async move {
+            let permit = match host.shared.queue.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    return Ok(problem_response(
+                        503,
+                        "queue full",
+                        &[("retry-after".into(), "1".into())],
+                    ));
+                }
+            };
+            let out = match admit(&host, req, peer_addr) {
+                Ok(native) => handler(native).await,
+                Err(e) => (Err(e), "admission".into(), "admission"),
+            };
+            drop(permit);
+            let (result, _route, _stage) = out;
+            match result {
+                Ok(plain) => Ok(render(plain)),
+                // service errors abort the connection in hyper; limits become
+                // proper problem responses instead
+                Err(e) => {
+                    let (status, which) = match &e {
+                        HttpError::Limited { status, which } => (*status, *which),
+                        HttpError::BadBody(_) => (400, "body"),
+                        HttpError::QueueFull => (503, "queue"),
+                        HttpError::Io(_) => (500, "io"),
+                    };
+                    Ok(problem_response(status, which, &[]))
+                }
+            }
+        })
+    }
+}
+
+/// Admission over the native head only: URI/header limits are enforced here
+/// with zero materialization — no query parse, no header clone, no body poll.
+/// The queue permit is already held by the caller (before this function).
+fn admit(
+    host: &HttpHost,
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+) -> Result<NativeRequest, HttpError> {
+    let limits = host.shared.limits;
+    let (parts, body) = req.into_parts();
+    let uri = parts.uri;
+    if uri.path().len() + query_raw_len(&uri) > limits.max_uri_bytes {
+        return Err(HttpError::Limited {
+            status: 414,
+            which: "uri",
+        });
+    }
+    if parts.headers.len() > limits.max_headers {
+        return Err(HttpError::Limited {
+            status: 431,
+            which: "headers",
+        });
+    }
+    let header_bytes = parts
+        .headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len())
+        .sum::<usize>();
+    if header_bytes > limits.max_header_bytes {
+        return Err(HttpError::Limited {
+            status: 431,
+            which: "headers",
+        });
+    }
+    Ok(NativeRequest {
+        request_id: format!(
+            "req-{}-{}",
+            host.shared.start_unix_ms,
+            host.shared.request_clock.fetch_add(1, Ordering::Relaxed)
+        ),
+        peer_addr,
+        method: parts.method,
+        uri,
+        headers: parts.headers,
+        body,
+        started: Instant::now(),
+    })
+}
+
+fn render(p: PlainResponse) -> Response<http_body_util::Full<hyper::body::Bytes>> {
+    let mut builder = Response::builder().status(p.status);
+    for (k, v) in &p.headers {
+        builder = builder.header(
+            HeaderName::from_bytes(k.as_bytes()).unwrap_or(HeaderName::from_static("x-unknown")),
+            HeaderValue::from_str(v).unwrap_or(HeaderValue::from_static("")),
+        );
+    }
+    if p.head_only {
+        let mut r = builder
+            .body(http_body_util::Full::new(hyper::body::Bytes::new()))
+            .expect("static response");
+        r.headers_mut().insert(
+            "content-length",
+            HeaderValue::from_str(&p.body.len().to_string()).unwrap(),
+        );
+        return r;
+    }
+    builder
+        .body(http_body_util::Full::new(hyper::body::Bytes::from(p.body)))
+        .expect("static response")
+}
+
+fn problem_response(
+    status: u16,
+    detail: &str,
+    extra: &[(String, String)],
+) -> Response<http_body_util::Full<hyper::body::Bytes>> {
+    let mut plain = PlainResponse {
+        status,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(&serde_json::json!({
+            "type": "https://velqu.dev/problems/overload",
+            "title": "Overloaded",
+            "status": status,
+            "detail": detail,
+        }))
+        .unwrap_or_default(),
+        head_only: false,
+    };
+    plain.headers.extend(extra.iter().cloned());
+    render(plain)
+}
+
+/// Repeated-key behavior for query/cookie fields. M24-006-B freezes
+/// schema-facing semantics as last-value-wins while retaining arrival order
+/// in the raw pair list for diagnostics and future policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatedKeyPolicy {
+    LastValueWins,
+}
+
+pub const QUERY_REPEATED_KEY_POLICY: RepeatedKeyPolicy = RepeatedKeyPolicy::LastValueWins;
+
+/// Parse query pairs without collapsing duplicates. Consumers apply the
+/// declared repeated-key policy when projecting into schema objects.
+pub fn parse_query(raw: &str) -> Vec<(String, String)> {
+    parse_query_with_policy(raw, QUERY_REPEATED_KEY_POLICY)
+}
+
+pub fn parse_query_with_policy(raw: &str, policy: RepeatedKeyPolicy) -> Vec<(String, String)> {
+    let mut out = VecDeque::new();
+    match policy {
+        RepeatedKeyPolicy::LastValueWins => {}
+    }
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        out.push_back((percent_decode(k), percent_decode(v)));
+    }
+    out.into()
+}
+
+/// Invalid-byte behavior for percent-decoded query/cookie values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidBytePolicy {
+    ReplaceWithUfffd,
+}
+
+/// Malformed `%` escapes remain literal; decoded bytes that are not UTF-8
+/// become U+FFFD. This policy is shared by query and future cookie decoding.
+pub const QUERY_INVALID_BYTE_POLICY: InvalidBytePolicy = InvalidBytePolicy::ReplaceWithUfffd;
+
+pub fn percent_decode(s: &str) -> String {
+    percent_decode_with_policy(s, QUERY_INVALID_BYTE_POLICY)
+}
+
+pub fn percent_decode_with_policy(s: &str, policy: InvalidBytePolicy) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push(hi << 4 | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b'%');
+            i += 1;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    match policy {
+        InvalidBytePolicy::ReplaceWithUfffd => String::from_utf8_lossy(&out).into_owned(),
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_headers_are_data_not_identity() {
+        for name in [
+            "X-Forwarded-For",
+            "x-forwarded-proto",
+            "X-Forwarded-Host",
+            "X-Forwarded-Port",
+            "X-Forwarded-All",
+            "Forwarded",
+            "Host",
+        ] {
+            assert!(
+                is_untrusted_ingress_header(name),
+                "{name} must stay untrusted"
+            );
+        }
+        for name in ["Authorization", "X-Trace-Id", "Content-Type"] {
+            assert!(!is_untrusted_ingress_header(name));
+        }
+
+        let peer = "127.0.0.1:4321".parse().unwrap();
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.10".parse().unwrap());
+        headers.insert("host", "attacker.invalid".parse().unwrap());
+        assert_eq!(connection_peer(peer, &headers), peer);
+    }
+
+    #[test]
+    fn query_parsing_and_decoding() {
+        let q = parse_query("ms=50&name=Rafi+Z&x=%41");
+        assert_eq!(q[0], ("ms".into(), "50".into()));
+        assert_eq!(q[1], ("name".into(), "Rafi Z".into()));
+        assert_eq!(q[2], ("x".into(), "A".into()));
+        assert!(parse_query("").is_empty());
+    }
+
+    #[test]
+    fn repeated_query_policy_preserves_pairs_for_last_value_projection() {
+        assert_eq!(QUERY_REPEATED_KEY_POLICY, RepeatedKeyPolicy::LastValueWins);
+        let pairs = parse_query_with_policy("a=1&a=2&b=3", QUERY_REPEATED_KEY_POLICY);
+        assert_eq!(
+            pairs,
+            vec![
+                ("a".into(), "1".into()),
+                ("a".into(), "2".into()),
+                ("b".into(), "3".into())
+            ]
+        );
+        let mut projected = std::collections::BTreeMap::new();
+        for (key, value) in pairs {
+            projected.insert(key, value);
+        }
+        assert_eq!(projected.get("a"), Some(&"2".to_string()));
+    }
+
+    #[test]
+    fn declared_header_value_joins_duplicates_and_is_lossy() {
+        use hyper::header::{HeaderMap, HeaderName, HeaderValue};
+        let mut map = HeaderMap::new();
+        map.append(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_str("Bearer a").unwrap(),
+        );
+        map.append(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_str("Bearer b").unwrap(),
+        );
+        // duplicate values join in arrival order (HTTP list semantics)
+        assert_eq!(
+            declared_header_value(&map, "authorization").as_deref(),
+            Some("Bearer a, Bearer b")
+        );
+        // absent name → None (declared but not sent)
+        assert_eq!(declared_header_value(&map, "x-missing"), None);
+        // non-UTF8 bytes convert lossily — no panic, no rejection
+        let mut raw = HeaderMap::new();
+        raw.insert(
+            HeaderName::from_static("x-bin"),
+            HeaderValue::from_bytes(&[0x41, 0xff, 0xfe, 0x42]).unwrap(),
+        );
+        let v = declared_header_value(&raw, "x-bin").unwrap();
+        assert!(v.starts_with('A') && v.ends_with('B') && v.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn header_materialization_lowercases_names_and_keeps_values() {
+        use hyper::header::HeaderValue;
+        let mut map = hyper::HeaderMap::new();
+        map.insert(
+            "Content-Type",
+            HeaderValue::from_str("application/json").unwrap(),
+        );
+        map.insert("X-Custom", HeaderValue::from_str("v").unwrap());
+        let pairs = materialize_headers(&map);
+        assert!(pairs.contains(&("content-type".to_string(), "application/json".to_string())));
+        assert!(pairs.contains(&("x-custom".to_string(), "v".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod trace_id_tests {
+    use super::*;
+
+    fn headers(list: &[(&str, &str)]) -> hyper::HeaderMap {
+        let mut map = hyper::HeaderMap::new();
+        for (k, v) in list {
+            map.insert(
+                hyper::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                hyper::header::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn extracts_x_trace_id_and_w3c_traceparent_id() {
+        let h = headers(&[("x-trace-id", "abc-123")]);
+        assert_eq!(extract_trace_id(&h).as_deref(), Some("abc-123"));
+
+        let h = headers(&[(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )]);
+        assert_eq!(
+            extract_trace_id(&h).as_deref(),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+    }
+
+    #[test]
+    fn absent_headers_return_none() {
+        let h = headers(&[]);
+        assert_eq!(extract_trace_id(&h), None);
+    }
+
+    #[test]
+    fn rejects_control_chars_oversized_and_empty_ids() {
+        let h = headers(&[("x-trace-id", "bad id")]); // space: non-graphic
+        assert_eq!(extract_trace_id(&h), None);
+        let h = headers(&[("x-trace-id", "")]);
+        assert_eq!(extract_trace_id(&h), None);
+        let oversized = "a".repeat(129);
+        let h = headers(&[("x-trace-id", oversized.as_str())]);
+        assert_eq!(extract_trace_id(&h), None);
+        let max_ok = "a".repeat(128);
+        let h = headers(&[("x-trace-id", max_ok.as_str())]);
+        assert_eq!(extract_trace_id(&h).as_deref(), Some(max_ok.as_str()));
+    }
+}
